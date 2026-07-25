@@ -1,0 +1,43 @@
+# WebGuard — Tracked Domains
+# One domain per line. Subdomains are matched automatically.
+# e.g. "facebook.com" also blocks m.facebook.com, web.facebook.com, etc.
+# Lines starting with # are ignored.
+
+# Meta
+facebook.com
+instagram.com
+threads.net
+whatsapp.com
+
+# Twitter / X
+twitter.com
+x.com
+
+# Google / Alphabet
+youtube.com
+youtu.be
+
+# TikTok / ByteDance
+tiktok.com
+tiktokv.com
+
+# Snap
+snapchat.com
+
+# Reddit
+reddit.com
+redd.it
+
+# Microsoft
+linkedin.com
+
+# Other social / video
+pinterest.com
+tumblr.com
+discord.com
+twitch.tv
+vimeo.com
+dailymotion.com
+kick.com
+telegram.org
+telegram.me

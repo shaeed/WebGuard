@@ -1,0 +1,90 @@
+#!/bin/sh
+# webguard-status — show per-device per-site WebGuard state
+# Usage: webguard-status [--watch]
+
+STATE_DIR="/tmp/webguard/state"
+CONFIG_FILE="/etc/webguard/config"
+
+ALLOW_MINUTES=20
+BLOCK_HOURS=4
+[ -f "$CONFIG_FILE" ] && . "$CONFIG_FILE"
+
+ALLOW_SECONDS=$(( ALLOW_MINUTES * 60 ))
+BLOCK_SECONDS=$(( BLOCK_HOURS * 3600 ))
+
+_fmt() {
+    local s="$1"
+    if [ "$s" -ge 3600 ]; then
+        printf '%dh %02dm' $(( s / 3600 )) $(( (s % 3600) / 60 ))
+    elif [ "$s" -ge 60 ]; then
+        printf '%dm %02ds' $(( s / 60 )) $(( s % 60 ))
+    else
+        printf '%ds' "$s"
+    fi
+}
+
+print_status() {
+    local now; now=$(date +%s)
+    local sf ip group mac state first_seen block_start elapsed remaining found
+
+    printf '\n%-18s %-17s %-16s %-9s %-14s %-20s\n' \
+        "IP" "MAC" "SITE" "STATE" "ELAPSED" "REMAINING"
+    printf '%0.s-' $(seq 1 96); printf '\n'
+
+    found=0
+
+    # State files are named <safe_ip>@<safe_group>
+    for sf in "${STATE_DIR}"/*; do
+        [ -f "$sf" ] || continue
+        # Only process files with @ separator (per-domain state files)
+        case "$sf" in *@*) ;; *) continue;; esac
+
+        ip=$(grep '^IP=' "$sf" | cut -d= -f2-)
+        group=$(grep '^GROUP=' "$sf" | cut -d= -f2-)
+        mac=$(grep '^MAC=' "$sf" | cut -d= -f2-)
+        state=$(grep '^STATE=' "$sf" | cut -d= -f2-)
+        first_seen=$(grep '^FIRST_SEEN=' "$sf" | cut -d= -f2-)
+        block_start=$(grep '^BLOCK_START=' "$sf" | cut -d= -f2-)
+
+        elapsed="-"
+        remaining="-"
+
+        case "$state" in
+            ALLOWED)
+                elapsed_s=$(( now - first_seen ))
+                remaining_s=$(( ALLOW_SECONDS - elapsed_s ))
+                [ "$remaining_s" -lt 0 ] && remaining_s=0
+                elapsed=$(_fmt "$elapsed_s")
+                remaining="block in $(_fmt "$remaining_s")"
+                ;;
+            BLOCKED)
+                elapsed_s=$(( now - block_start ))
+                remaining_s=$(( BLOCK_SECONDS - elapsed_s ))
+                [ "$remaining_s" -lt 0 ] && remaining_s=0
+                elapsed=$(_fmt "$elapsed_s")
+                remaining="unblock in $(_fmt "$remaining_s")"
+                ;;
+        esac
+
+        printf '%-18s %-17s %-16s %-9s %-14s %-20s\n' \
+            "$ip" "$mac" "$group" "$state" "$elapsed" "$remaining"
+        found=1
+    done
+
+    if [ "$found" -eq 0 ]; then
+        printf '  (no sites accessed yet)\n'
+    fi
+    printf '\n'
+}
+
+if [ "$1" = "--watch" ]; then
+    while true; do
+        clear
+        printf 'WebGuard Status  [%s]  (Ctrl+C to exit)\n' "$(date '+%H:%M:%S')"
+        print_status
+        sleep 5
+    done
+else
+    printf 'WebGuard Status  [%s]\n' "$(date '+%H:%M:%S')"
+    print_status
+fi

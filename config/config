@@ -1,0 +1,11 @@
+# WebGuard Configuration
+# Changes require restarting the daemon: /etc/init.d/webguard restart
+
+# How long to allow access before blocking (minutes)
+ALLOW_MINUTES=20
+
+# How long to block after the allow window expires (hours)
+BLOCK_HOURS=4
+
+# Port used by the internal sinkhole DNS instance (don't change unless conflicting)
+BLOCK_DNS_PORT=5353

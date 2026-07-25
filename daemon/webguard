@@ -1,0 +1,397 @@
+#!/bin/sh
+# webguard — Time-based per-client per-site website blocking daemon for OpenWrt/GL.iNet
+#
+# State machine per (client IP, domain group):
+#   IDLE    --(first DNS query for that site)-----> ALLOWED  (allow timer starts)
+#   ALLOWED --(after ALLOW_MINUTES)---------------> BLOCKED  (added to per-IP sinkhole)
+#   BLOCKED --(after BLOCK_HOURS)-----------------> IDLE     (removed from sinkhole, reset)
+#
+# Each website has its own independent timer per device. Blocking one site does
+# not affect other sites for the same device.
+
+# ── Paths ────────────────────────────────────────────────────────────────────
+CONFIG_FILE="/etc/webguard/config"
+DOMAINS_FILE="/etc/webguard/domains"
+STATE_DIR="/tmp/webguard/state"
+SINKHOLE_DIR="/tmp/webguard/sinkhole"
+RUN_DIR="/tmp/webguard"
+LOG_FILE="/var/log/webguard.log"
+DAEMON_PID="${RUN_DIR}/webguard.pid"
+LOG_FIFO="${RUN_DIR}/log.pipe"
+
+# ── Defaults (overridden by /etc/webguard/config) ────────────────────────────
+ALLOW_MINUTES=20
+BLOCK_HOURS=4
+# Per-device sinkholes run on port (SINKHOLE_BASE_PORT + last IP octet).
+# e.g. 192.168.10.100 -> port 6100. Ensure this range is free on your router.
+SINKHOLE_BASE_PORT=6000
+
+[ -f "$CONFIG_FILE" ] && . "$CONFIG_FILE"
+
+ALLOW_SECONDS=$(( ALLOW_MINUTES * 60 ))
+BLOCK_SECONDS=$(( BLOCK_HOURS * 3600 ))
+
+ROUTER_IP="$(uci get network.lan.ipaddr 2>/dev/null || echo '192.168.8.1')"
+
+# ── Logging ───────────────────────────────────────────────────────────────────
+log() {
+    printf '%s [%-7s] %s\n' "$(date '+%Y-%m-%d %H:%M:%S')" "$1" "$2" | tee -a "$LOG_FILE"
+}
+
+# ── State file helpers ────────────────────────────────────────────────────────
+# One file per (IP, domain group): /tmp/webguard/state/192_168_10_100@facebook_com
+# Fields: IP, GROUP, MAC, STATE, FIRST_SEEN, BLOCK_START
+
+_sf() {
+    local safe_ip safe_grp
+    safe_ip=$(printf '%s' "$1" | tr '.' '_')
+    safe_grp=$(printf '%s' "$2" | tr '.' '_')
+    printf '%s/%s@%s' "$STATE_DIR" "$safe_ip" "$safe_grp"
+}
+
+sf_get() {
+    # sf_get <ip> <group> <field>
+    local sf; sf=$(_sf "$1" "$2")
+    [ -f "$sf" ] || { printf ''; return; }
+    grep "^${3}=" "$sf" | cut -d= -f2-
+}
+
+sf_set() {
+    # sf_set <ip> <group> <field> <value>
+    local sf tmp; sf=$(_sf "$1" "$2"); tmp="${sf}.tmp"
+    if [ -f "$sf" ] && grep -q "^${3}=" "$sf"; then
+        grep -v "^${3}=" "$sf" > "$tmp"
+        printf '%s=%s\n' "$3" "$4" >> "$tmp"
+        mv "$tmp" "$sf"
+    else
+        printf '%s=%s\n' "$3" "$4" >> "$sf"
+    fi
+}
+
+sf_init() {
+    # sf_init <ip> <group> <epoch_now>
+    local ip="$1" group="$2" now="$3" mac sf
+    sf=$(_sf "$ip" "$group")
+    mac=$(awk -v ip="$ip" '$1==ip && $4!="00:00:00:00:00:00" {print $4; exit}' \
+        /proc/net/arp 2>/dev/null)
+    printf 'IP=%s\nGROUP=%s\nMAC=%s\nSTATE=ALLOWED\nFIRST_SEEN=%s\nBLOCK_START=0\n' \
+        "$ip" "$group" "${mac:-unknown}" "$now" > "$sf"
+    log INFO "Client $ip — allow window for '$group': ${ALLOW_MINUTES}min"
+}
+
+# ── Domain matching ───────────────────────────────────────────────────────────
+
+get_domain_group() {
+    # Print the matching root domain pattern from DOMAINS_FILE, or return 1
+    local domain="$1" pattern
+    while IFS= read -r pattern; do
+        case "$pattern" in ''|\#*) continue;; esac
+        pattern=$(printf '%s' "$pattern" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+        [ -z "$pattern" ] && continue
+        case "$domain" in
+            "$pattern"|*."$pattern")
+                printf '%s' "$pattern"
+                return 0
+                ;;
+        esac
+    done < "$DOMAINS_FILE"
+    return 1
+}
+
+# ── Per-IP sinkhole management ────────────────────────────────────────────────
+# Each device that has one or more sites blocked gets its own dnsmasq instance
+# blocking only those specific sites. Other sites remain accessible.
+
+_sinkhole_port() {
+    # Fixed port per IP: SINKHOLE_BASE_PORT + last octet
+    local last; last=$(printf '%s' "$1" | awk -F. '{print $4}')
+    printf '%d' $(( SINKHOLE_BASE_PORT + last ))
+}
+
+_sinkhole_conf() {
+    printf '%s/%s.conf' "$SINKHOLE_DIR" "$(printf '%s' "$1" | tr '.' '_')"
+}
+
+_sinkhole_pid() {
+    printf '%s/%s.pid' "$SINKHOLE_DIR" "$(printf '%s' "$1" | tr '.' '_')"
+}
+
+_apply_ip_redirect() {
+    local ip="$1" port="$2"
+    # Allow redirected DNS to reach the sinkhole through the router's INPUT firewall.
+    # Without this, GL.iNet's fw3 INPUT chain drops packets to non-whitelisted ports.
+    iptables -C INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null || \
+        iptables -I INPUT 1 -p udp --dport "$port" -j ACCEPT
+    iptables -C INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null || \
+        iptables -I INPUT 1 -p tcp --dport "$port" -j ACCEPT
+
+    # Redirect this client's DNS to the per-IP sinkhole.
+    # INSERT at position 1 so these rules fire before dns_dispatcher and zone chains.
+    iptables -t nat -C PREROUTING -s "$ip" -p udp --dport 53 \
+        -j REDIRECT --to-port "$port" 2>/dev/null || \
+    iptables -t nat -I PREROUTING 1 -s "$ip" -p udp --dport 53 \
+        -j REDIRECT --to-port "$port"
+    iptables -t nat -C PREROUTING -s "$ip" -p tcp --dport 53 \
+        -j REDIRECT --to-port "$port" 2>/dev/null || \
+    iptables -t nat -I PREROUTING 1 -s "$ip" -p tcp --dport 53 \
+        -j REDIRECT --to-port "$port"
+
+    log INFO "iptables: $ip DNS -> :$port (INPUT+PREROUTING rules added)"
+}
+
+_remove_ip_redirect() {
+    local ip="$1" port="$2"
+    iptables -t nat -D PREROUTING -s "$ip" -p udp --dport 53 \
+        -j REDIRECT --to-port "$port" 2>/dev/null
+    iptables -t nat -D PREROUTING -s "$ip" -p tcp --dport 53 \
+        -j REDIRECT --to-port "$port" 2>/dev/null
+    iptables -D INPUT -p udp --dport "$port" -j ACCEPT 2>/dev/null
+    iptables -D INPUT -p tcp --dport "$port" -j ACCEPT 2>/dev/null
+    log INFO "iptables: $ip DNS rules removed (port $port)"
+}
+
+rebuild_ip_sinkhole() {
+    # Regenerate and restart the per-IP sinkhole based on current BLOCKED state files.
+    # Called whenever any (ip, domain) transitions to/from BLOCKED.
+    local ip="$1" port conf pid safe_ip sf state group blocked_count
+    port=$(_sinkhole_port "$ip")
+    conf=$(_sinkhole_conf "$ip")
+    pid=$(_sinkhole_pid "$ip")
+    safe_ip=$(printf '%s' "$ip" | tr '.' '_')
+
+    # Count how many domains are currently BLOCKED for this IP
+    blocked_count=0
+    for sf in "${STATE_DIR}/${safe_ip}@"*; do
+        [ -f "$sf" ] || continue
+        state=$(grep '^STATE=' "$sf" | cut -d= -f2-)
+        [ "$state" = "BLOCKED" ] && blocked_count=$(( blocked_count + 1 ))
+    done
+
+    # Stop existing sinkhole for this IP (if any)
+    if [ -f "$pid" ] && kill -0 "$(cat "$pid")" 2>/dev/null; then
+        kill "$(cat "$pid")" 2>/dev/null
+        sleep 1
+    fi
+    rm -f "$pid"
+
+    if [ "$blocked_count" -gt 0 ]; then
+        # Write sinkhole config: block only the BLOCKED domains for this IP
+        printf 'port=%d\nno-resolv\nno-hosts\nserver=8.8.8.8\nserver=1.1.1.1\n' \
+            "$port" > "$conf"
+        for sf in "${STATE_DIR}/${safe_ip}@"*; do
+            [ -f "$sf" ] || continue
+            state=$(grep '^STATE=' "$sf" | cut -d= -f2-)
+            [ "$state" = "BLOCKED" ] || continue
+            group=$(grep '^GROUP=' "$sf" | cut -d= -f2-)
+            [ -z "$group" ] && continue
+            printf 'address=/%s/0.0.0.0\naddress=/%s/::\n' "$group" "$group" >> "$conf"
+        done
+
+        log INFO "Starting sinkhole for $ip on :$port (${blocked_count} site(s) blocked)..."
+        dnsmasq --conf-file="$conf" --pid-file="$pid" 2>> "$LOG_FILE"
+        sleep 1
+
+        if [ -f "$pid" ] && kill -0 "$(cat "$pid")" 2>/dev/null; then
+            log INFO "Sinkhole started OK (PID $(cat "$pid"))"
+        else
+            log ERROR "Sinkhole FAILED to start for $ip :$port — check config: $conf"
+            return 1
+        fi
+
+        _apply_ip_redirect "$ip" "$port"
+    else
+        # No sites blocked — remove redirect so normal DNS is used
+        _remove_ip_redirect "$ip" "$port"
+        rm -f "$conf"
+        log INFO "All sites unblocked for $ip — DNS redirect removed"
+    fi
+}
+
+# ── Timer engine ──────────────────────────────────────────────────────────────
+
+check_timers() {
+    local sf ip group state first_seen block_start now elapsed
+    now=$(date +%s)
+
+    for sf in "${STATE_DIR}"/*; do
+        [ -f "$sf" ] || continue
+
+        ip=$(grep '^IP=' "$sf" | cut -d= -f2-)
+        group=$(grep '^GROUP=' "$sf" | cut -d= -f2-)
+        state=$(grep '^STATE=' "$sf" | cut -d= -f2-)
+        first_seen=$(grep '^FIRST_SEEN=' "$sf" | cut -d= -f2-)
+        block_start=$(grep '^BLOCK_START=' "$sf" | cut -d= -f2-)
+
+        [ -z "$ip" ] || [ -z "$group" ] || [ -z "$state" ] && continue
+
+        case "$state" in
+            ALLOWED)
+                elapsed=$(( now - first_seen ))
+                if [ "$elapsed" -ge "$ALLOW_SECONDS" ]; then
+                    sf_set "$ip" "$group" STATE BLOCKED
+                    sf_set "$ip" "$group" BLOCK_START "$now"
+                    rebuild_ip_sinkhole "$ip"
+                    log INFO "TIMER $ip '$group' -> BLOCKED (used ${elapsed}s)"
+                fi
+                ;;
+            BLOCKED)
+                elapsed=$(( now - block_start ))
+                if [ "$elapsed" -ge "$BLOCK_SECONDS" ]; then
+                    sf_set "$ip" "$group" STATE IDLE
+                    sf_set "$ip" "$group" FIRST_SEEN 0
+                    sf_set "$ip" "$group" BLOCK_START 0
+                    rebuild_ip_sinkhole "$ip"
+                    log INFO "TIMER $ip '$group' -> IDLE (blocked for ${elapsed}s)"
+                fi
+                ;;
+        esac
+    done
+}
+
+# ── Query handler ─────────────────────────────────────────────────────────────
+
+on_query() {
+    local ip="$1" domain="$2" group state now
+    now=$(date +%s)
+
+    case "$ip" in
+        127.*|0.0.0.0|"$ROUTER_IP") return;;
+    esac
+
+    group=$(get_domain_group "$domain") || return
+
+    state=$(sf_get "$ip" "$group" STATE)
+    case "$state" in
+        ""|IDLE) sf_init "$ip" "$group" "$now" ;;
+        *) ;;  # ALLOWED or BLOCKED — timers handle transitions
+    esac
+}
+
+# ── Setup ─────────────────────────────────────────────────────────────────────
+
+setup() {
+    mkdir -p "$STATE_DIR" "$SINKHOLE_DIR" "$RUN_DIR" "$(dirname "$LOG_FILE")"
+    printf '%s\n' "$$" > "$DAEMON_PID"
+
+    # Enable dnsmasq query logging via UCI (GL.iNet manages dnsmasq via UCI,
+    # not /etc/dnsmasq.d/, so this is the only reliable way to enable logging)
+    uci set dhcp.@dnsmasq[0].logqueries=1
+    uci commit dhcp
+    /etc/init.d/dnsmasq restart
+    sleep 3
+    log INFO "dnsmasq query logging enabled via UCI"
+
+    # Redirect external DNS to this router (bypass prevention).
+    # APPEND so per-device block rules (INSERTed at pos 1) always take priority.
+    # Unlike the previous DROP approach, this never breaks internet for devices
+    # that have a custom DNS server configured.
+    iptables -t nat -C PREROUTING -p udp --dport 53 ! -d "$ROUTER_IP" \
+        -j REDIRECT --to-port 53 2>/dev/null || \
+    iptables -t nat -A PREROUTING -p udp --dport 53 ! -d "$ROUTER_IP" \
+        -j REDIRECT --to-port 53
+    iptables -t nat -C PREROUTING -p tcp --dport 53 ! -d "$ROUTER_IP" \
+        -j REDIRECT --to-port 53 2>/dev/null || \
+    iptables -t nat -A PREROUTING -p tcp --dport 53 ! -d "$ROUTER_IP" \
+        -j REDIRECT --to-port 53
+
+    log INFO "=== WebGuard started (allow:${ALLOW_MINUTES}m, block:${BLOCK_HOURS}h) ==="
+}
+
+# ── Teardown ──────────────────────────────────────────────────────────────────
+
+teardown() {
+    log INFO "=== WebGuard shutting down ==="
+    local _sf _ip _port _seen
+
+    # Stop all per-IP sinkhole dnsmasq instances and remove their INPUT rules
+    for _sf in "${SINKHOLE_DIR}"/*.pid; do
+        [ -f "$_sf" ] || continue
+        kill "$(cat "$_sf")" 2>/dev/null
+    done
+    for _conf in "${SINKHOLE_DIR}"/*.conf; do
+        [ -f "$_conf" ] || continue
+        _port=$(grep '^port=' "$_conf" | cut -d= -f2-)
+        [ -n "$_port" ] && {
+            iptables -D INPUT -p udp --dport "$_port" -j ACCEPT 2>/dev/null
+            iptables -D INPUT -p tcp --dport "$_port" -j ACCEPT 2>/dev/null
+        }
+    done
+
+    # Remove per-IP iptables redirects (deduplicated by IP)
+    _seen=""
+    for _sf in "${STATE_DIR}"/*; do
+        [ -f "$_sf" ] || continue
+        _ip=$(grep '^IP=' "$_sf" | cut -d= -f2-)
+        [ -z "$_ip" ] && continue
+        case "$_seen" in *"|${_ip}|"*) continue;; esac
+        _seen="${_seen}|${_ip}|"
+        _port=$(_sinkhole_port "$_ip")
+        _remove_ip_redirect "$_ip" "$_port"
+    done
+
+    # Remove catch-all external DNS redirect
+    iptables -t nat -D PREROUTING -p udp --dport 53 ! -d "$ROUTER_IP" \
+        -j REDIRECT --to-port 53 2>/dev/null
+    iptables -t nat -D PREROUTING -p tcp --dport 53 ! -d "$ROUTER_IP" \
+        -j REDIRECT --to-port 53 2>/dev/null
+
+    # Restore dnsmasq to not log queries
+    uci set dhcp.@dnsmasq[0].logqueries=0
+    uci commit dhcp
+    /etc/init.d/dnsmasq restart
+
+    kill "$TAIL_PID" 2>/dev/null
+    rm -f "$DAEMON_PID" "$LOG_FIFO"
+    log INFO "=== WebGuard stopped ==="
+    exit 0
+}
+
+trap teardown INT TERM HUP
+
+# ── Main loop ─────────────────────────────────────────────────────────────────
+
+setup
+
+log INFO "Monitoring syslog for DNS queries (logread -f)..."
+
+_run_loop() {
+    rm -f "$LOG_FIFO"
+    mkfifo "$LOG_FIFO"
+
+    logread -f > "$LOG_FIFO" 2>/dev/null &
+    TAIL_PID=$!
+
+    LAST_CHECK=$(date +%s)
+
+    while IFS= read -r line; do
+        now=$(date +%s)
+
+        if [ $(( now - LAST_CHECK )) -ge 30 ]; then
+            check_timers
+            LAST_CHECK=$now
+        fi
+
+        # Match only dnsmasq query lines from syslog
+        # Format: "... dnsmasq[PID]: query[A] domain.com from 1.2.3.4"
+        case "$line" in
+            *dnsmasq*query\[*)
+                domain=$(printf '%s' "$line" | \
+                    awk '{for(i=1;i<=NF;i++) if($i~/^query\[/){print $(i+1); exit}}')
+                client=$(printf '%s' "$line" | awk '{print $NF}')
+                case "$client" in
+                    [0-9]*.[0-9]*.[0-9]*.[0-9]*)
+                        on_query "$client" "$domain"
+                        ;;
+                esac
+                ;;
+        esac
+    done < "$LOG_FIFO"
+
+    kill "$TAIL_PID" 2>/dev/null
+}
+
+while true; do
+    _run_loop
+    log WARN "Log pipe closed — restarting in 3s..."
+    sleep 3
+done

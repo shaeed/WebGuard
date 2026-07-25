@@ -1,0 +1,36 @@
+#!/bin/sh /etc/rc.common
+# OpenWrt procd init script for WebGuard
+# Installs to /etc/init.d/webguard
+
+USE_PROCD=1
+START=95   # Start late (after network and dnsmasq are up)
+STOP=10    # Stop early (before network goes down)
+
+DAEMON="/usr/sbin/webguard"
+LOG="/var/log/webguard.log"
+
+start_service() {
+    procd_open_instance
+    procd_set_param command "$DAEMON"
+    procd_set_param stdout 1
+    procd_set_param stderr 1
+    # Restart the daemon automatically if it crashes
+    procd_set_param respawn 3600 5 0
+    procd_close_instance
+}
+
+stop_service() {
+    # procd sends SIGTERM; the daemon's trap handles cleanup
+    return 0
+}
+
+reload_service() {
+    stop
+    sleep 1
+    start
+}
+
+service_triggers() {
+    # Restart WebGuard if the network interface comes back up
+    procd_add_reload_trigger "network"
+}
