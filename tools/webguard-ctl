@@ -1,0 +1,96 @@
+#!/bin/sh
+# webguard-ctl — manual overrides for a running WebGuard daemon
+# Installed to /usr/sbin/webguard-ctl
+#
+# Edits state files directly and reapplies the per-IP sinkhole immediately,
+# without touching the daemon's log-following loop or restarting it. This is
+# what the LuCI UI (and you, from the CLI) uses for force-block / force-unblock
+# / reset-device actions.
+#
+# Usage:
+#   webguard-ctl block   <ip> <group>   # force this site BLOCKED for this device now
+#   webguard-ctl unblock <ip> <group>   # force this site back to IDLE for this device
+#   webguard-ctl reset   <ip>           # reset ALL sites to IDLE for this device
+#   webguard-ctl rebuild <ip>           # reapply sinkhole/iptables from current state (no state change)
+
+. /usr/lib/webguard/functions.sh
+
+_valid_ip() {
+    case "$1" in
+        [0-9]*.[0-9]*.[0-9]*.[0-9]*)
+            local o
+            for o in $(printf '%s' "$1" | tr '.' ' '); do
+                case "$o" in
+                    ''|*[!0-9]*) return 1 ;;
+                esac
+                [ "$o" -le 255 ] || return 1
+            done
+            return 0
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+_valid_group() {
+    case "$1" in
+        ''|*[!A-Za-z0-9.-]*) return 1 ;;
+        *) return 0 ;;
+    esac
+}
+
+usage() {
+    printf 'Usage: webguard-ctl block|unblock <ip> <group>\n'
+    printf '       webguard-ctl reset|rebuild <ip>\n'
+    exit 1
+}
+
+cmd="$1"
+ip="$2"
+
+[ -n "$cmd" ] && [ -n "$ip" ] || usage
+_valid_ip "$ip" || { printf 'ERROR: invalid IP: %s\n' "$ip" >&2; exit 1; }
+
+case "$cmd" in
+    block|unblock)
+        group="$3"
+        [ -n "$group" ] || usage
+        _valid_group "$group" || { printf 'ERROR: invalid group: %s\n' "$group" >&2; exit 1; }
+
+        now=$(date +%s)
+        sf=$(_sf "$ip" "$group")
+        [ -f "$sf" ] || sf_init "$ip" "$group" "$now"
+
+        if [ "$cmd" = block ]; then
+            sf_set "$ip" "$group" STATE BLOCKED
+            sf_set "$ip" "$group" BLOCK_START "$now"
+            log INFO "CTL $ip '$group' -> BLOCKED (manual override)"
+        else
+            sf_set "$ip" "$group" STATE IDLE
+            sf_set "$ip" "$group" FIRST_SEEN 0
+            sf_set "$ip" "$group" BLOCK_START 0
+            log INFO "CTL $ip '$group' -> IDLE (manual override)"
+        fi
+        rebuild_device_blocking "$ip"
+        ;;
+
+    reset)
+        safe_ip=$(printf '%s' "$ip" | tr '.' '_')
+        for sf in "${STATE_DIR}/${safe_ip}@"*; do
+            [ -f "$sf" ] || continue
+            grp=$(grep '^GROUP=' "$sf" | cut -d= -f2-)
+            sf_set "$ip" "$grp" STATE IDLE
+            sf_set "$ip" "$grp" FIRST_SEEN 0
+            sf_set "$ip" "$grp" BLOCK_START 0
+        done
+        log INFO "CTL $ip -> all sites reset to IDLE (manual override)"
+        rebuild_device_blocking "$ip"
+        ;;
+
+    rebuild)
+        rebuild_device_blocking "$ip"
+        ;;
+
+    *) usage ;;
+esac
+
+printf 'OK\n'

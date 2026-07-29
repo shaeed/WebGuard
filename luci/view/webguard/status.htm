@@ -1,0 +1,262 @@
+<%+header%>
+
+<h2 name="content"><%:WebGuard%></h2>
+<div class="cbi-map-descr"><%:Time-based, per-device, per-site social media blocker.%></div>
+
+<style type="text/css">
+#wg-toolbar { margin: 10px 0; }
+#wg-toolbar .cbi-button { margin-right: 8px; }
+#wg-msg { margin-left: 8px; font-weight: bold; }
+.wg-table { width: 100%; border-collapse: collapse; margin-bottom: 18px; }
+.wg-table th, .wg-table td { border: 1px solid rgba(128,128,128,0.3); padding: 6px 10px; text-align: left; }
+.wg-device-head { background: rgba(128,128,128,0.08); font-size: 1.05em; }
+.wg-device-head .wg-mac { font-weight: normal; opacity: 0.7; font-size: 0.9em; }
+.wg-device-head .cbi-button { float: right; }
+.wg-badge { padding: 2px 8px; border-radius: 3px; font-weight: bold; font-size: 0.9em; color: #fff; }
+.wg-badge.wg-idle { background: #7f8c8d; }
+.wg-badge.wg-allowed { background: #27ae60; }
+.wg-badge.wg-blocked { background: #c0392b; }
+.wg-err { color: #c0392b; }
+.wg-section { margin-top: 22px; }
+.wg-section label { display: block; margin: 6px 0; }
+.wg-section input[type=number] { width: 100px; }
+#wg-domains { font-family: monospace; }
+</style>
+
+<div id="wg-toolbar">
+    <button id="wg-restart-btn" class="cbi-button cbi-button-reset" type="button"><%:Restart Daemon%></button>
+    <button id="wg-refresh-btn" class="cbi-button" type="button"><%:Refresh Now%></button>
+    <span id="wg-msg"></span>
+</div>
+
+<div class="cbi-section wg-section">
+    <h3><%:Status%></h3>
+    <div id="wg-status-root"><%:Loading…%></div>
+</div>
+
+<div class="cbi-section wg-section">
+    <h3><%:Timing%></h3>
+    <form id="wg-config-form">
+        <label><%:Allow window (minutes)%>:
+            <input type="number" id="wg-allow-minutes" min="1" max="1440" required>
+        </label>
+        <label><%:Block cooldown (hours)%>:
+            <input type="number" id="wg-block-hours" min="1" max="168" required>
+        </label>
+        <label><%:Sinkhole base port%>:
+            <input type="number" id="wg-sinkhole-port" min="1024" max="65280" required>
+        </label>
+        <button type="submit" class="cbi-button cbi-button-save">
+            <%:Save & Restart Daemon%>
+        </button>
+    </form>
+</div>
+
+<div class="cbi-section wg-section">
+    <h3><%:Tracked Domains%></h3>
+    <div class="cbi-map-descr"><%:One domain per line. Subdomains are matched automatically. Lines starting with # are comments. Applies immediately, no restart needed.%></div>
+    <textarea id="wg-domains" rows="16" style="width:100%"></textarea><br>
+    <button id="wg-domains-save" class="cbi-button cbi-button-save" type="button"><%:Save Domains%></button>
+</div>
+
+<script type="text/javascript">
+(function () {
+    var API = {
+        status:   "<%=luci.dispatcher.build_url('admin', 'services', 'webguard', 'status_json')%>",
+        cfgGet:   "<%=luci.dispatcher.build_url('admin', 'services', 'webguard', 'config_get')%>",
+        cfgSet:   "<%=luci.dispatcher.build_url('admin', 'services', 'webguard', 'config_set')%>",
+        domGet:   "<%=luci.dispatcher.build_url('admin', 'services', 'webguard', 'domains_get')%>",
+        domSet:   "<%=luci.dispatcher.build_url('admin', 'services', 'webguard', 'domains_set')%>",
+        override: "<%=luci.dispatcher.build_url('admin', 'services', 'webguard', 'override')%>",
+        resetIp:  "<%=luci.dispatcher.build_url('admin', 'services', 'webguard', 'reset_ip')%>",
+        restart:  "<%=luci.dispatcher.build_url('admin', 'services', 'webguard', 'restart')%>"
+    };
+
+    var msgEl = document.getElementById('wg-msg');
+    var statusRoot = document.getElementById('wg-status-root');
+    var lastStatus = null;
+    var lastFetchedAt = 0;
+
+    function esc(s) {
+        return String(s).replace(/[&<>"']/g, function (c) {
+            return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+        });
+    }
+
+    function pad2(n) { return (n < 10 ? '0' : '') + n; }
+
+    function fmtDuration(s) {
+        if (s < 0) s = 0;
+        s = Math.floor(s);
+        if (s >= 3600) return Math.floor(s / 3600) + 'h ' + pad2(Math.floor((s % 3600) / 60)) + 'm';
+        if (s >= 60) return Math.floor(s / 60) + 'm ' + pad2(s % 60) + 's';
+        return s + 's';
+    }
+
+    function showMsg(text, isErr) {
+        msgEl.textContent = text;
+        msgEl.style.color = isErr ? '#c0392b' : '#27ae60';
+        window.clearTimeout(showMsg._t);
+        showMsg._t = window.setTimeout(function () { msgEl.textContent = ''; }, 4000);
+    }
+
+    function get(url) {
+        return fetch(url, { credentials: 'same-origin' }).then(function (r) { return r.json(); });
+    }
+
+    function post(url, data) {
+        var body = Object.keys(data).map(function (k) {
+            return encodeURIComponent(k) + '=' + encodeURIComponent(data[k]);
+        }).join('&');
+        return fetch(url, {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: body
+        }).then(function (r) { return r.json(); });
+    }
+
+    function render(data) {
+        lastStatus = data;
+        lastFetchedAt = Date.now() / 1000;
+
+        var devices = data.devices || [];
+        if (devices.length === 0) {
+            statusRoot.innerHTML = '<p><em><%:No sites accessed yet.%></em></p>';
+            return;
+        }
+
+        var byIp = {}, order = [];
+        devices.forEach(function (d) {
+            if (!byIp[d.ip]) { byIp[d.ip] = []; order.push(d.ip); }
+            byIp[d.ip].push(d);
+        });
+        order.sort();
+
+        var html = '';
+        order.forEach(function (ip) {
+            var rows = byIp[ip];
+            rows.sort(function (a, b) { return a.group < b.group ? -1 : (a.group > b.group ? 1 : 0); });
+            var label = rows[0].hostname ? (rows[0].hostname + ' — ' + ip) : ip;
+
+            html += '<table class="wg-table"><thead><tr>';
+            html += '<th colspan="4" class="wg-device-head">' + esc(label) +
+                ' <span class="wg-mac">(' + esc(rows[0].mac) + ')</span>' +
+                ' <button type="button" class="cbi-button cbi-button-remove wg-reset-btn" data-ip="' + esc(ip) + '"><%:Reset device%></button>' +
+                '</th></tr>';
+            html += '<tr><th><%:Site%></th><th><%:State%></th><th><%:Time%></th><th><%:Actions%></th></tr>';
+            html += '</thead><tbody>';
+
+            rows.forEach(function (d) {
+                var stateClass = d.state === 'BLOCKED' ? 'wg-blocked' : (d.state === 'ALLOWED' ? 'wg-allowed' : 'wg-idle');
+                var label2 = d.state === 'BLOCKED' ? '<%:unblocks in%>' : (d.state === 'ALLOWED' ? '<%:blocks in%>' : '');
+                var remaining = d.deadline - data.now;
+
+                html += '<tr data-ip="' + esc(ip) + '" data-group="' + esc(d.group) + '" data-deadline="' + d.deadline + '" data-label="' + esc(label2) + '">';
+                html += '<td>' + esc(d.group) + '</td>';
+                html += '<td><span class="wg-badge ' + stateClass + '">' + esc(d.state) + '</span></td>';
+                html += '<td class="wg-remaining">' + (label2 ? (label2 + ' ' + fmtDuration(remaining)) : '-') + '</td>';
+                html += '<td>' +
+                    '<button type="button" class="cbi-button wg-block-btn" data-ip="' + esc(ip) + '" data-group="' + esc(d.group) + '"' + (d.state === 'BLOCKED' ? ' disabled' : '') + '><%:Block now%></button> ' +
+                    '<button type="button" class="cbi-button cbi-button-apply wg-unblock-btn" data-ip="' + esc(ip) + '" data-group="' + esc(d.group) + '"' + (d.state === 'IDLE' ? ' disabled' : '') + '><%:Unblock%></button>' +
+                    '</td></tr>';
+            });
+
+            html += '</tbody></table>';
+        });
+
+        statusRoot.innerHTML = html;
+
+        statusRoot.querySelectorAll('.wg-block-btn').forEach(function (btn) {
+            btn.addEventListener('click', function () { doOverride(btn.dataset.ip, btn.dataset.group, 'block'); });
+        });
+        statusRoot.querySelectorAll('.wg-unblock-btn').forEach(function (btn) {
+            btn.addEventListener('click', function () { doOverride(btn.dataset.ip, btn.dataset.group, 'unblock'); });
+        });
+        statusRoot.querySelectorAll('.wg-reset-btn').forEach(function (btn) {
+            btn.addEventListener('click', function () { doReset(btn.dataset.ip); });
+        });
+    }
+
+    function doOverride(ip, group, action) {
+        post(API.override, { ip: ip, group: group, action: action }).then(function (res) {
+            if (res && res.ok) { showMsg('<%:Applied.%>'); refresh(); }
+            else { showMsg('<%:Failed.%>', true); }
+        }).catch(function () { showMsg('<%:Request failed.%>', true); });
+    }
+
+    function doReset(ip) {
+        if (!window.confirm('<%:Reset all sites for this device to IDLE?%>')) return;
+        post(API.resetIp, { ip: ip }).then(function (res) {
+            if (res && res.ok) { showMsg('<%:Device reset.%>'); refresh(); }
+            else { showMsg('<%:Failed.%>', true); }
+        }).catch(function () { showMsg('<%:Request failed.%>', true); });
+    }
+
+    function refresh() {
+        return get(API.status).then(render).catch(function () {
+            statusRoot.innerHTML = '<p class="wg-err"><%:Failed to load status.%></p>';
+        });
+    }
+
+    function tick() {
+        if (!lastStatus) return;
+        var now = lastStatus.now + (Date.now() / 1000 - lastFetchedAt);
+        statusRoot.querySelectorAll('tr[data-deadline]').forEach(function (tr) {
+            var label = tr.dataset.label;
+            if (!label) return;
+            var remaining = parseFloat(tr.dataset.deadline) - now;
+            var cell = tr.querySelector('.wg-remaining');
+            if (cell) cell.textContent = label + ' ' + fmtDuration(remaining);
+        });
+    }
+
+    function loadConfig() {
+        get(API.cfgGet).then(function (cfg) {
+            document.getElementById('wg-allow-minutes').value = cfg.allow_minutes;
+            document.getElementById('wg-block-hours').value = cfg.block_hours;
+            document.getElementById('wg-sinkhole-port').value = cfg.sinkhole_base_port;
+        });
+    }
+
+    function loadDomains() {
+        get(API.domGet).then(function (res) {
+            document.getElementById('wg-domains').value = res.content || '';
+        });
+    }
+
+    document.getElementById('wg-config-form').addEventListener('submit', function (e) {
+        e.preventDefault();
+        post(API.cfgSet, {
+            allow_minutes: document.getElementById('wg-allow-minutes').value,
+            block_hours: document.getElementById('wg-block-hours').value,
+            sinkhole_base_port: document.getElementById('wg-sinkhole-port').value
+        }).then(function (res) {
+            if (res && res.ok) { showMsg('<%:Saved. Daemon restarting…%>'); setTimeout(refresh, 4000); }
+            else { showMsg((res && res.error) || '<%:Failed to save.%>', true); }
+        }).catch(function () { showMsg('<%:Request failed.%>', true); });
+    });
+
+    document.getElementById('wg-domains-save').addEventListener('click', function () {
+        post(API.domSet, { content: document.getElementById('wg-domains').value }).then(function (res) {
+            if (res && res.ok) showMsg('<%:Domains saved.%>');
+            else showMsg('<%:Failed to save domains.%>', true);
+        }).catch(function () { showMsg('<%:Request failed.%>', true); });
+    });
+
+    document.getElementById('wg-restart-btn').addEventListener('click', function () {
+        if (!window.confirm('<%:Restart the WebGuard daemon now?%>')) return;
+        post(API.restart, {}).then(function () { showMsg('<%:Restart triggered.%>'); });
+    });
+
+    document.getElementById('wg-refresh-btn').addEventListener('click', refresh);
+
+    loadConfig();
+    loadDomains();
+    refresh();
+    window.setInterval(refresh, 5000);
+    window.setInterval(tick, 1000);
+})();
+</script>
+
+<%+footer%>

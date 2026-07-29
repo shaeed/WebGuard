@@ -1,0 +1,19 @@
+# WebGuard — IP-block exclusions
+#
+# Domains listed here are still DNS-tracked/blocked as normal (allow window,
+# cooldown, sinkhole), but NEVER get the additional IP-layer block that
+# webguard applies to defeat DNS caching / DNS-over-HTTPS bypass.
+#
+# Why exclude a domain: services like YouTube/Google share front-end edge
+# IPs across many unrelated properties (Search, Gmail, Drive, ...). Blocking
+# an IP observed for youtube.com risks collateral-blocking those other
+# services on the same device. Meta/Twitter/TikTok/etc. are less prone to
+# this, which is why they're not excluded by default.
+#
+# One domain per line, subdomains matched automatically. Lines starting
+# with # are ignored. Changes take effect on the next block cycle — no
+# restart needed.
+
+# Google / Alphabet (shared front-end IPs with Search, Gmail, Drive, etc.)
+youtube.com
+youtu.be
